@@ -2,14 +2,15 @@
 // @name         [Facebook] Reel Downloader
 // @namespace    https://github.com/myouisaur/Facebook
 // @icon         https://www.facebook.com/favicon.ico
-// @version      8.0
-// @description  Adds a responsive button to safely route and download Facebook reels via FDownloader.
+// @version      8.2
+// @description  Adds a button to Facebook reels and videos that downloads them in the highest available quality.
 // @author       Xiv
 // @match        *://*.facebook.com/*
 // @match        *://fdownloader.net/*
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_openInTab
+// @grant        window.close
 // @run-at       document-idle
 // @noframes
 // @updateURL    https://myouisaur.github.io/Facebook/reel-downloader.user.js
@@ -30,17 +31,44 @@
         LOG_PREFIX: '[FB Reel Downloader]',
         FDOWNLOADER_URL: 'https://fdownloader.net/en',
         STORED_LINK_KEY: 'fb_stored_link',
+
+        // Feature flags
+        CLOSE_TAB_AFTER_DOWNLOAD: true,
+        OPEN_TAB_IN_BACKGROUND: true,
+
+        // Timing (ms)
         DEBOUNCE_TIME_MS: 2000,
         OBSERVER_TIMEOUT_MS: 10000,
+        OPTIONS_WAIT_MS: 30000,
+        RENDER_WAIT_MS: 120000,
+        TAB_CLOSE_DELAY_MS: 2500,
+        OBSERVER_DEBOUNCE_MS: 150,
+
         SVG_PATHS: {
             DOWNLOAD: 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z',
             SUCCESS: 'M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z',
             ERROR: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z'
         },
+
+        // Tab titles shown during/after automation (icons so state is not color-only)
+        MESSAGES: {
+            PROCESSING:     '⏳ Processing...',
+            RENDERING:      '⚙️ Rendering...',
+            DOWNLOADING:    '⬇️ Downloading...',
+            NO_OPTIONS:     '❌ No MP4 Options Found',
+            RENDER_TIMEOUT: '❌ Render Timed Out',
+            ELEMENT_TIMEOUT:'❌ Element Timeout'
+        },
+
         selectors: {
             fdown: {
                 input: ['#s_input', '.search__input'],
-                submit: ['button.btn-red[onclick*="ksearchvideo"]', '#btn-submit', '.search__button', 'button.btn-red']
+                submit: ['button.btn-red[onclick*="ksearchvideo"]', '#btn-submit', '.search__button', 'button.btn-red'],
+                resultRows: ['#fbdownloader tr', 'table tr'],
+                qualityCell: 'td.video-quality',
+                directLink: 'a.download-link-fb',
+                renderBtn: 'button[onclick*="convertFile"][onclick*="mp4"]',
+                finalLink: ['#btn_convert_dl', 'a.btn-convert-dl']
             }
         }
     };
@@ -55,6 +83,11 @@
 
     // Modern FDownloader Utilities
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    function createError(code, detail) {
+        return Object.assign(new Error(detail || code), { code });
+    }
+
     const domUtils = {
         simulateClick: (element) => {
             if (!element) return;
@@ -74,6 +107,65 @@
                 warn('Failed to inject value into input', e);
             }
         },
+        isVisible: (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length)),
+
+        queryAllFirst: (selectors) => {
+            for (const selector of [].concat(selectors)) {
+                const found = document.querySelectorAll(selector);
+                if (found.length) return Array.from(found);
+            }
+            return [];
+        },
+
+        // `check` returns a truthy value to resolve, or throws to reject early
+        waitFor: (check, { timeoutMs = 15000, timeoutCode = 'ELEMENT_TIMEOUT', label = 'the page element' } = {}) => {
+            return new Promise((resolve, reject) => {
+                let observer = null;
+                let timer = null;
+                let debounce = null;
+                let settled = false;
+
+                const finish = (fn, value) => {
+                    if (settled) return;
+                    settled = true;
+                    observer?.disconnect();
+                    clearTimeout(timer);
+                    clearTimeout(debounce);
+                    fn(value);
+                };
+
+                const evaluate = () => {
+                    try {
+                        const result = check();
+                        if (result) finish(resolve, result);
+                    } catch (error) {
+                        finish(reject, error);
+                    }
+                };
+
+                evaluate();
+                if (settled) return;
+
+                observer = new MutationObserver(() => {
+                    if (debounce) return;
+                    debounce = setTimeout(() => {
+                        debounce = null;
+                        evaluate();
+                    }, CONFIG.OBSERVER_DEBOUNCE_MS);
+                });
+                observer.observe(document.documentElement, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['style', 'href', 'class']
+                });
+
+                timer = setTimeout(() => {
+                    finish(reject, createError(timeoutCode, `Timed out waiting for ${label}. The site layout may have changed.`));
+                }, timeoutMs);
+            });
+        },
+
         waitForElement: (selectors, timeoutMs = 15000) => {
             const selectorArray = Array.isArray(selectors) ? selectors : [selectors];
             return new Promise((resolve, reject) => {
@@ -288,7 +380,7 @@
             pathElement.setAttribute('d', CONFIG.SVG_PATHS.SUCCESS);
 
             setTimeout(() => {
-                GM_openInTab(CONFIG.FDOWNLOADER_URL, { active: true, insert: true });
+                GM_openInTab(CONFIG.FDOWNLOADER_URL, { active: !CONFIG.OPEN_TAB_IN_BACKGROUND, insert: true });
             }, 150);
         });
 
@@ -302,8 +394,97 @@
     }
 
     // ==========================================
-    // FDOWNLOADER LOGIC (Upgraded Diagnostics)
+    // FDOWNLOADER LOGIC
     // ==========================================
+    function setStatus(key) {
+        document.title = CONFIG.MESSAGES[key] || CONFIG.MESSAGES.ELEMENT_TIMEOUT;
+    }
+
+    // "1080p" -> 1080, "720p (HD)" -> 720. Returns null when no height is found.
+    function parseQualityHeight(text) {
+        const match = /(\d{3,4})\s*p/i.exec(text || '');
+        return match ? parseInt(match[1], 10) : null;
+    }
+
+    function hasRealHref(el) {
+        return /^https?:\/\//i.test(el?.getAttribute('href') || '');
+    }
+
+    // Only MP4 rows have a direct link or an mp4 Render button, so MP3 rows are skipped automatically
+    function collectMp4Options() {
+        const sel = CONFIG.selectors.fdown;
+        const options = [];
+
+        for (const row of domUtils.queryAllFirst(sel.resultRows)) {
+            const labelCell = row.querySelector(sel.qualityCell);
+            if (!labelCell) continue;
+
+            const directLink = row.querySelector(sel.directLink);
+            const renderBtn = row.querySelector(sel.renderBtn);
+            const isDirect = hasRealHref(directLink);
+            const action = isDirect ? directLink : renderBtn;
+            if (!action) continue;
+
+            const height = parseQualityHeight(labelCell.textContent);
+            if (!height) {
+                warn(`Could not read the quality label "${labelCell.textContent.trim()}"; skipping that row.`);
+                continue;
+            }
+
+            options.push({ action, height, needsRender: !isDirect, label: labelCell.textContent.trim() });
+        }
+        return options;
+    }
+
+    // Rows are not sorted by quality, so compare all of them. On a tie, prefer the one that needs no render.
+    function pickHighestQuality(options) {
+        return options.reduce((best, current) => {
+            if (current.height !== best.height) return current.height > best.height ? current : best;
+            return (best.needsRender && !current.needsRender) ? current : best;
+        });
+    }
+
+    function findFinalLink() {
+        const link = CONFIG.selectors.fdown.finalLink
+            .map(selector => document.querySelector(selector))
+            .find(Boolean);
+        return (hasRealHref(link) && domUtils.isVisible(link)) ? link : null;
+    }
+
+    function finishDownload(clickTarget) {
+        setStatus('DOWNLOADING');
+        domUtils.simulateClick(clickTarget);
+
+        if (CONFIG.CLOSE_TAB_AFTER_DOWNLOAD && typeof window.close === 'function') {
+            setTimeout(() => window.close(), CONFIG.TAB_CLOSE_DELAY_MS);
+        }
+    }
+
+    async function downloadBestOption() {
+        const options = await domUtils.waitFor(
+            () => { const found = collectMp4Options(); return found.length ? found : null; },
+            { timeoutMs: CONFIG.OPTIONS_WAIT_MS, timeoutCode: 'NO_OPTIONS', label: 'the list of MP4 download options' }
+        );
+
+        const best = pickHighestQuality(options);
+        log(`Selected ${best.label} out of ${options.length} MP4 options (render needed: ${best.needsRender})`);
+
+        if (!best.needsRender) {
+            finishDownload(best.action);
+            return;
+        }
+
+        setStatus('RENDERING');
+        domUtils.simulateClick(best.action);
+
+        const finalLink = await domUtils.waitFor(findFinalLink, {
+            timeoutMs: CONFIG.RENDER_WAIT_MS,
+            timeoutCode: 'RENDER_TIMEOUT',
+            label: 'the rendered download button'
+        });
+        finishDownload(finalLink);
+    }
+
     function initFDownloader() {
         const executeDownload = async () => {
             let rawData = null;
@@ -330,18 +511,17 @@
             try { GM_setValue(CONFIG.STORED_LINK_KEY, null); } catch(e) {}
 
             try {
-                document.title = "⏳ Processing..."; // NEW: Diagnostics
+                setStatus('PROCESSING');
                 const input = await domUtils.waitForElement(CONFIG.selectors.fdown.input);
                 const submitBtn = await domUtils.waitForElement(CONFIG.selectors.fdown.submit);
 
                 domUtils.setInputValue(input, url);
                 await sleep(300);
-
-                document.title = "✅ Ready!"; // NEW: Diagnostics
                 domUtils.simulateClick(submitBtn);
 
+                await downloadBestOption();
             } catch (error) {
-                document.title = "❌ Element Timeout"; // NEW: Diagnostics
+                setStatus(error.code || 'ELEMENT_TIMEOUT');
                 warn('Automation aborted:', error.message);
             }
         };
